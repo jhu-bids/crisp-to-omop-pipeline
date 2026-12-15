@@ -1,0 +1,735 @@
+# Databricks notebook source
+# MAGIC %md
+# MAGIC This notebook is meant to make features out of the condition_occurrence Table.
+# MAGIC
+# MAGIC Starting with Charlson/Elixhauser flags.
+# MAGIC
+# MAGIC Did confirm that while observation table data is also all in ICD10CM, using those data combined with these to get elixhauser adds no additional benefit. 
+# MAGIC
+# MAGIC  
+# MAGIC Written by Kirby.
+# MAGIC
+# MAGIC Created 30 Mar 2022
+# MAGIC
+# MAGIC Runtime: A few minutes when using SQL on full CRISP condition data.
+# MAGIC Originally was ~2 hours for full CRISP Condition Data using icd package. 
+# MAGIC
+
+# COMMAND ----------
+
+# Package setup
+import numpy as np
+import pandas as pd
+import os
+import matplotlib.pyplot as plt
+# import icd
+from pyspark.sql.functions import *
+from pyspark.sql.window import Window
+
+# COMMAND ----------
+
+# Manually look for conditions that Charlson/Elixhauser didn't find. 
+cond_test = spark.table('crisp_sep2021.condition_occurrence').select( 'person_id', 'condition_source_concept_id')
+
+# Load in relevant concept_ids and concept_codes.
+concepts = spark.table('omop_vocab_20210727.concept').select('concept_id', 'concept_name', 'vocabulary_id', 'concept_code')
+
+# Get ICD10CM codes and descriptions.
+cond_test = cond_test.join(concepts.withColumnRenamed('concept_id', 'condition_source_concept_id'), on='condition_source_concept_id', how='left')
+
+# Keyword search for ICD10 codes to use for conditions. 
+keywords = ['aids', 'hiv', 'acquired immunodeficiency syndrome']
+for keyword in keywords:
+  print(keyword)
+  rel_concepts = cond_test.where(lower(col('concept_name')).contains(keyword))
+  # For inspecting concept names.
+  rel_concepts = rel_concepts.select('concept_name', 'concept_code').distinct()
+  # For getting codes to use. 
+#   rel_concepts = rel_concepts.select('concept_code').distinct()
+  display(rel_concepts)
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- Based on SQL Query version of Charlson comorbidity indices from Chris. 
+# MAGIC
+# MAGIC -- Filter down data just to relevant time frames by subbing out the table in FROM in filt_cond
+# MAGIC
+# MAGIC -- CREATE OR REPLACE TABLE pos_out_cov_test_pred_cov_inpat.cond_feat AS (
+# MAGIC CREATE OR REPLACE VIEW cond_feat AS (
+# MAGIC
+# MAGIC -- Get observation window start and end dates (obs_start_date and obs_end_date) with each patient, join it with the condition data, filter that down to just where condition_end_date >= obs_start date and condition_start_date <= obs_end_date. 
+# MAGIC WITH filt_cond AS (
+# MAGIC   SELECT label.person_id, label.obs_end, cond.condition_source_concept_id
+# MAGIC   FROM pos_out_cov_test_pred_cov_inpat.labels AS label
+# MAGIC   INNER JOIN crisp_sep2021.condition_occurrence AS cond ON cond.person_id = label.person_id
+# MAGIC   WHERE 
+# MAGIC   cond.condition_end_date >= label.obs_start AND 
+# MAGIC   cond.condition_start_date <= label.obs_end
+# MAGIC   )
+# MAGIC   
+# MAGIC -- Then join that with concept codes, and get relevant concept codes for each condition to make binary flags.
+# MAGIC
+# MAGIC SELECT 
+# MAGIC t1.person_id, t1.obs_end,
+# MAGIC -- congestive heart failure. 
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,6) IN ('I09.81') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('I50')
+# MAGIC )) THEN 1 ELSE 0 END) AS cong_heart_fail_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('I09.9', 'I11.0', 'I13.0', 'I13.2', 'I25.5', 'I42.0', 'I42.9', 'P29.0') OR 
+# MAGIC t2.concept_code BETWEEN 'I42.5' AND 'I42.9' OR 
+# MAGIC SUBSTRING(t2.concept_code,1,4) IN ('I43.', 'I50.')
+# MAGIC )) THEN 1 ELSE 0 END) AS cong_heart_fail_quan_flag,
+# MAGIC
+# MAGIC -- cardiac arrhythmia
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('I45.6', 'I45.9', 'R00.0', 'R00.1', 'R00.8', 'T82.1', 'Z45.0', 'Z95.0') OR 
+# MAGIC t2.concept_code BETWEEN 'I44.1' AND 'I44.3' OR 
+# MAGIC SUBSTRING(t2.concept_code,1,4) IN ('147.', '148.', '149.')
+# MAGIC )) THEN 1 ELSE 0 END) AS card_arrhy_quan_flag,
+# MAGIC
+# MAGIC -- valvular disease
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('A52.0', 'I09.1', 'I09.8') OR 
+# MAGIC t2.concept_code BETWEEN 'I05' AND 'I08.99' OR 
+# MAGIC t2.concept_code BETWEEN 'I34' AND 'I39.99' OR 
+# MAGIC t2.concept_code BETWEEN 'Q23.0' AND 'Q23.39' OR 
+# MAGIC t2.concept_code BETWEEN 'Z95.2' AND 'Z95.4' 
+# MAGIC )) THEN 1 ELSE 0 END) AS valve_dis_quan_flag,
+# MAGIC
+# MAGIC -- pulmonary circulatory disorders
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('I28.0', 'I28.8', 'I28.9') OR 
+# MAGIC t2.concept_code BETWEEN 'I26' AND 'I27.9'
+# MAGIC )) THEN 1 ELSE 0 END) AS pulm_circ_disord_quan_flag,
+# MAGIC
+# MAGIC -- peripheral vascular disorders
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('I10') 
+# MAGIC )) THEN 1 ELSE 0 END) AS periph_vasc_dis_quan_flag,
+# MAGIC
+# MAGIC -- Hypertension, uncomplicated
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('I10') 
+# MAGIC )) THEN 1 ELSE 0 END) AS hyperten_uncomp_quan_flag,
+# MAGIC
+# MAGIC -- Hypertension, complicated
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('I11', 'I12', 'I13', 'I15') 
+# MAGIC )) THEN 1 ELSE 0 END) AS hyperten_comp_quan_flag,
+# MAGIC
+# MAGIC -- hypertension, via AHRQ
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('I10') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('O10.0', 'O10.9', 'I11.9', 'I15.2', 'I15.8', 'I15.9') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('I11.0', 'I13.0', 'I13.2', 'I12.9', 'I15.0', 'I15.1', 'I12.0', 'I16.0', 'I16.1', 'I16.9', 'I67.4', 'O10.1', 'O10.2', 'O10.3', 'O10.4', 'O11.1', 'O11.2', 'O11.3', 'O11.4', 'O11.5', 'O11.9') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,6) IN ('I13.10', 'I13.11')
+# MAGIC )) THEN 1 ELSE 0 END) AS hypertension_ahrq_flag,
+# MAGIC
+# MAGIC -- Paralysis
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('G04.1', 'G11.4', 'G80.1', 'G80.2', 'G83.9') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,4) IN ('G81.', 'G82.') OR 
+# MAGIC t2.concept_code BETWEEN 'G83.0' AND 'G83.4' 
+# MAGIC )) THEN 1 ELSE 0 END) AS paralysis_quan_flag,
+# MAGIC
+# MAGIC -- Other Neurological Disorders
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('G10', 'G11', 'G12', 'G20', 'G30', 'G35') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('E75.0', 'E75.1', 'E75.4', 'F84.2', 'G13.2', 'G13.8', 'G21.4', 'G24.0', 'G24.2', 'G24.8', 'G25.4', 'G25.5', 'G31.1', 'G31.2', 'G31.8', 'G31.9') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,6) IN ('E75.23', 'E75.25', 'E75.29', 'G25.81', 'G31.01', 'G31.09', 'G32.81')
+# MAGIC )) THEN 1 ELSE 0 END) AS other_neuro_quan_flag,
+# MAGIC
+# MAGIC -- Chronic pulmonary disease
+# MAGIC MAX(
+# MAGIC CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('J68.4') OR 
+# MAGIC t2.concept_code BETWEEN 'J40' AND 'J47.ZZZZ' OR 
+# MAGIC t2.concept_code BETWEEN 'J60' AND 'J67.ZZZZ'
+# MAGIC )) THEN 1 ELSE 0 END) AS chronic_pulm_dis_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('I27.8', 'I27.9', 'J68.4', 'J70.1', 'J70.3') OR 
+# MAGIC t2.concept_code BETWEEN 'J40' AND 'J47.ZZZZ' OR 
+# MAGIC t2.concept_code BETWEEN 'J60' AND 'J67.ZZZZ'
+# MAGIC )) THEN 1 ELSE 0 END) AS chronic_pulm_dis_quan_flag,
+# MAGIC
+# MAGIC -- Diabetes, uncomplicated
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('O24') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('E08.0', 'E08.1', 'E08.9', 'E09.0', 'E09.1', 'E09.9', 'E10.1', 'E10.9', 'E11.0', 'E11.9', 'E13.0', 'E13.1', 'E13.9')
+# MAGIC )) THEN 1 ELSE 0 END) AS diab_uncomp_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('E10.0', 'E10.1', 'E10.9', 'E11.0', 'E11.1', 'E11.9', 'E12.0', 'E12.1', 'E12.9', 'E13.0', 'E13.1', 'E13.9', 'E14.0', 'E14.1', 'E14.9')
+# MAGIC )) THEN 1 ELSE 0 END) AS diab_uncomp_quan_flag,
+# MAGIC
+# MAGIC -- diabetes, complicated
+# MAGIC MAX(CASE WHEN ((
+# MAGIC t2.concept_code BETWEEN 'E10.2' AND 'E10.8' OR 
+# MAGIC t2.concept_code BETWEEN 'E11.2' AND 'E11.8' OR 
+# MAGIC t2.concept_code BETWEEN 'E12.2' AND 'E12.8' OR 
+# MAGIC t2.concept_code BETWEEN 'E13.2' AND 'E13.8' OR 
+# MAGIC t2.concept_code BETWEEN 'E14.2' AND 'E14.8' 
+# MAGIC )) THEN 1 ELSE 0 END) AS diab_comp_quan_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('E08.2', 'E08.3', 'E08.4', 'E08.5', 'E08.6', 'E08.8', 'E09.2', 'E09.3', 'E09.4', 'E09.5', 'E09.6', 'E09.8', 'E10.2', 'E10.3', 'E10.4', 'E10.5', 'E10.6', 'E10.7', 'E10.8', 'E11.2', 'E11.3', 'E11.4', 'E11.5', 'E11.6', 'E11.8', 'E13.2', 'E13.3', 'E13.4', 'E13.5', 'E13.6', 'E13.8', 'P70.2')
+# MAGIC )) THEN 1 ELSE 0 END) AS diab_comp_ahrq_flag,
+# MAGIC
+# MAGIC -- Hyperthyroidism, AHRQ and QUAN agree.
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('E89.0') OR 
+# MAGIC t2.concept_code BETWEEN 'E00' AND 'E03.99'
+# MAGIC )) THEN 1 ELSE 0 END) AS hyperthyr_flag,
+# MAGIC
+# MAGIC -- Renal failure
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('N18', 'N19') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('I12.0', 'I13.1', 'N25.0', 'Z49.0', 'Z49.1', 'Z49.2', 'Z94.0', 'Z99.2')
+# MAGIC )) THEN 1 ELSE 0 END) AS renal_fail_quan_flag,
+# MAGIC
+# MAGIC -- Liver disease
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('B18', 'K73', 'K74') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('K70.0', 'K70.1', 'K70.2', 'K70.3', 'K70.4', 'K70.9', 'K71.3', 'K71.4', 'K71.5', 'K71.7', 'K72.1', 'K72.9', 'K75.4', 'K76.0', 'K76.6', 'K76.9', 'Z94.4') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,6) IN ('K75.81', 'K76.89')
+# MAGIC )) THEN 1 ELSE 0 END) AS liver_dis_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('B18', 'I85', 'K70') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('I86.4', 'I98.2', 'K71.1', 'K71.7', 'K76.0', 'Z94.4') OR 
+# MAGIC t2.concept_code BETWEEN 'K71.3' AND 'K71.5' OR 
+# MAGIC t2.concept_code BETWEEN 'K72.' AND 'K74.ZZZZ' OR 
+# MAGIC t2.concept_code BETWEEN 'K76.2' AND 'K76.9' 
+# MAGIC )) THEN 1 ELSE 0 END) AS liver_dis_quan_flag,
+# MAGIC
+# MAGIC -- Peptic ulcer disease, excluding bleeding
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('K25.7', 'K25.9', 'K26.7', 'K26.9', 'K27.7', 'K27.9', 'K28.7', 'K28.9')
+# MAGIC )) THEN 1 ELSE 0 END) AS peptic_ulcer_quan_flag,
+# MAGIC
+# MAGIC -- HIV/AIDS
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('B20', 'B21', 'B22', 'B23', 'B24', 'Z21')
+# MAGIC )) THEN 1 ELSE 0 END) AS hiv_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC t2.concept_code BETWEEN 'B20.' AND 'B22.ZZZZ' OR
+# MAGIC SUBSTRING(t2.concept_code,1,4) IN ('B24.')
+# MAGIC )) THEN 1 ELSE 0 END) AS hiv_quan_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC t2.concept_code IN ('O98.73', 'O98.713', 'B97.35', 'O98.712', 'O98.719', 'O98.72', 'O98.711', 'O98.71')  
+# MAGIC )) THEN 1 ELSE 0 END) AS hiv_manual_flag,
+# MAGIC
+# MAGIC -- Lymphoma
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('C86.0', 'C86.1', 'C86.2', 'C86.3', 'C86.4', 'C86.5', 'C86.6', 'C90.0', 'C90.1', 'C90.2', 'C90.3', 'C96.0', 'C96.2', 'C96.4', 'C96.9', 'C96.A', 'C96.Z') OR 
+# MAGIC t2.concept_code BETWEEN 'C81' AND 'C85.99' OR 
+# MAGIC t2.concept_code BETWEEN 'C88' AND 'C88.99' OR 
+# MAGIC SUBSTRING(t2.concept_code,1,6) IN ('D47.Z9')
+# MAGIC )) THEN 1 ELSE 0 END) AS lymphoma_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,4) IN ('C88.', 'C96.') OR 
+# MAGIC t2.concept_code BETWEEN 'C81' AND 'C85.99' OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('C90.0', 'C90.2')
+# MAGIC )) THEN 1 ELSE 0 END) AS lymphoma_quan_flag,
+# MAGIC
+# MAGIC -- metastatic cancer
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('C77', 'C78', 'C79', 'CB0', 'CB1', 'CB8', 'C80') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('R18.0')
+# MAGIC )) THEN 1 ELSE 0 END) AS metast_cancer_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC t2.concept_code BETWEEN 'C77.' AND 'C80.99'
+# MAGIC )) THEN 1 ELSE 0 END) AS metast_cancer_quan_flag,      
+# MAGIC
+# MAGIC -- Solid tumor without metastasis
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('C43', 'C97') OR 
+# MAGIC t2.concept_code BETWEEN 'C00' AND 'C26.ZZZZ' OR 
+# MAGIC t2.concept_code BETWEEN 'C30' AND 'C34.ZZZZ' OR 
+# MAGIC t2.concept_code BETWEEN 'C37' AND 'C41.ZZZZ' OR 
+# MAGIC t2.concept_code BETWEEN 'C45' AND 'C58.ZZZZ' OR 
+# MAGIC t2.concept_code BETWEEN 'C60' AND 'C76.ZZZZ'
+# MAGIC )) THEN 1 ELSE 0 END) AS tumor_no_metas_quan_flag,                
+# MAGIC
+# MAGIC -- rheumatoid arthritis/collagen vascular diseases
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('M05', 'M06', 'M08', 'M32', 'M33', 'M34', 'M35', 'M36', 'M45', 'M46', 'M48', 'M49') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('L90.0', 'L94.0', 'L94.1', 'L94.3', 'M12.0')
+# MAGIC )) THEN 1 ELSE 0 END) AS rheum_collag_vasc_dis_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('M05', 'M06', 'M08', 'M30', 'M45' ) OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('L94.0', 'L94.1', 'L94.3', 'M12.0', 'M12.3', 'M46.1', 'M46.8', 'M46.9') OR 
+# MAGIC t2.concept_code BETWEEN 'M31.0' AND 'M31.3' OR
+# MAGIC t2.concept_code BETWEEN 'M32.0' AND 'M35.99' 
+# MAGIC )) THEN 1 ELSE 0 END) AS rheum_collag_vasc_dis_quan_flag,
+# MAGIC
+# MAGIC -- coagulopathy
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('D69.1', 'D69.3', 'D69.4', 'D69.5', 'D69.6') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,6) IN ('D75.82', 'O99.11', 'O99.12', 'O99.13') OR 
+# MAGIC t2.concept_code BETWEEN 'D65' AND 'D68.99'
+# MAGIC )) THEN 1 ELSE 0 END) AS coagulopath_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('D69.1') OR 
+# MAGIC t2.concept_code BETWEEN 'D65' AND 'D68.99' OR 
+# MAGIC t2.concept_code BETWEEN 'D69.3' AND '69.6'
+# MAGIC )) THEN 1 ELSE 0 END) AS coagulopath_quan_flag,
+# MAGIC
+# MAGIC -- obesity
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('E66')
+# MAGIC )) THEN 1 ELSE 0 END) AS obesity_quan_flag,
+# MAGIC
+# MAGIC -- weight loss
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('R63.4') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('R64') OR 
+# MAGIC t2.concept_code BETWEEN 'E40' AND 'E46.99'
+# MAGIC )) THEN 1 ELSE 0 END) AS weight_loss_quan_flag,
+# MAGIC
+# MAGIC -- Fluid and electrolyte disorders
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('E86.0', 'E86.1', 'E86.9', 'E87.0', 'E87.1', 'E87.2', 'E87.3', 'E87.4', 'E87.5', 'E87.6', 'E87.8') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,6) IN ('E87.70', 'E87.71', 'E87.79')
+# MAGIC )) THEN 1 ELSE 0 END) AS fluid_electrol_dis_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('E86', 'E87') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,4) IN ('E22.2')
+# MAGIC )) THEN 1 ELSE 0 END) AS fluid_electrol_dis_quan_flag,
+# MAGIC
+# MAGIC -- blood loss anemia
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('D50.0') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,6) IN ('O90.81', 'O99.01', 'O99.02', 'O99.03')
+# MAGIC )) THEN 1 ELSE 0 END) AS blood_loss_anemia_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('D50.0') 
+# MAGIC )) THEN 1 ELSE 0 END) AS blood_loss_anemia_quan_flag,
+# MAGIC
+# MAGIC -- deficiency anemia
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('D51', 'D52', 'D53', 'D63') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('D50.1', 'D50.8', 'D50.9', 'D64.9')
+# MAGIC )) THEN 1 ELSE 0 END) AS def_anemia_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('D50.8', 'D50.9') OR
+# MAGIC t2.concept_code BETWEEN 'D51.0' AND 'D53.99'
+# MAGIC )) THEN 1 ELSE 0 END) AS def_anemia_quan_flag,
+# MAGIC
+# MAGIC -- alcohol abuse
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('F10')
+# MAGIC )) THEN 1 ELSE 0 END) AS alc_abuse_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('F10', 'E52', 'T51') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,4) IN ('G62.1', 'I42.6', 'K29.2', 'K70.0', 'K70.3', 'K70.9', 'Z50.2', 'Z71.4', 'Z72.1')
+# MAGIC )) THEN 1 ELSE 0 END) AS alc_abuse_quan_flag,
+# MAGIC
+# MAGIC -- drug abuse
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('F11', 'F12', 'F13', 'F14', 'F15', 'F16', 'F18', 'F19', 'F55') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,6) IN ('O99.32')
+# MAGIC )) THEN 1 ELSE 0 END) AS drug_abuse_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC t2.concept_code BETWEEN 'F11.0' AND 'F16.99' OR
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('F18', 'F19') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('Z71.5', 'Z72.2')
+# MAGIC )) THEN 1 ELSE 0 END) AS drug_abuse_quan_flag,
+# MAGIC
+# MAGIC -- psychoses
+# MAGIC MAX(CASE WHEN ((
+# MAGIC t2.concept_code BETWEEN 'F22.0' AND 'F25.99' OR
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('F20', 'F28', 'F29') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('F30.2', 'F31.2', 'F31.5') 
+# MAGIC )) THEN 1 ELSE 0 END) AS psychos_quan_flag,
+# MAGIC
+# MAGIC -- depression
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('F32', 'F33') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('F34.1') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,6) IN ('F43.21')
+# MAGIC )) THEN 1 ELSE 0 END) AS depress_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code, 1, 5) IN ('F20.4', 'F34.1', 'F41.2', 'F43.2') OR 
+# MAGIC SUBSTRING(t2.concept_code, 1, 3) IN ('F32', 'F33') OR 
+# MAGIC t2.concept_code BETWEEN 'F31.3' AND 'F31.5' 
+# MAGIC )) THEN 1 ELSE 0 END) AS depress_quan_flag
+# MAGIC
+# MAGIC -- Gets the filtered condition data.
+# MAGIC FROM filt_cond AS t1
+# MAGIC -- Gets concepts codes. 
+# MAGIC RIGHT JOIN omop_vocab_20210727.concept AS t2 ON t2.concept_id = t1.condition_source_concept_id 
+# MAGIC GROUP BY t1.person_id, t1.obs_end
+# MAGIC )
+# MAGIC
+
+# COMMAND ----------
+
+# Fill in 0s for patients in the label space missing condition data, under the assumption they had none of them. 
+feat_with_nans = spark.table('cond_feat')
+people_with_labels = spark.table('pos_out_cov_test_pred_cov_inpat.labels').select('person_id', 'obs_end')
+feat_with_nans = feat_with_nans.join(people_with_labels, on = ['person_id', 'obs_end'], how = 'right')
+feat_without_nans = feat_with_nans.fillna(0)
+feat_without_nans = feat_without_nans.orderBy('person_id')
+print('number of samples: ' + str(feat_without_nans.count()))
+
+# Save off result into table. 
+feat_without_nans.write.mode("overwrite").saveAsTable("pos_out_cov_test_pred_cov_inpat.cond_feat")
+display(feat_without_nans)
+
+# COMMAND ----------
+
+# MAGIC
+# MAGIC
+# MAGIC %sql
+# MAGIC
+# MAGIC -- Get proportion of conditions using Quan/AHRQ codes across all CRISP data and patients. 
+# MAGIC CREATE OR REPLACE TEMPORARY VIEW all_crisp_elixhauser AS (
+# MAGIC SELECT 
+# MAGIC t1.person_id,
+# MAGIC -- congestive heart failure. 
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,6) IN ('I09.81') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('I50')
+# MAGIC )) THEN 1 ELSE 0 END) AS cong_heart_fail_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('I09.9', 'I11.0', 'I13.0', 'I13.2', 'I25.5', 'I42.0', 'I42.9', 'P29.0') OR 
+# MAGIC t2.concept_code BETWEEN 'I42.5' AND 'I42.9' OR 
+# MAGIC SUBSTRING(t2.concept_code,1,4) IN ('I43.', 'I50.')
+# MAGIC )) THEN 1 ELSE 0 END) AS cong_heart_fail_quan_flag,
+# MAGIC
+# MAGIC -- cardiac arrhythmia
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('I45.6', 'I45.9', 'R00.0', 'R00.1', 'R00.8', 'T82.1', 'Z45.0', 'Z95.0') OR 
+# MAGIC t2.concept_code BETWEEN 'I44.1' AND 'I44.3' OR 
+# MAGIC SUBSTRING(t2.concept_code,1,4) IN ('147.', '148.', '149.')
+# MAGIC )) THEN 1 ELSE 0 END) AS card_arrhy_quan_flag,
+# MAGIC
+# MAGIC -- valvular disease
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('A52.0', 'I09.1', 'I09.8') OR 
+# MAGIC t2.concept_code BETWEEN 'I05' AND 'I08.99' OR 
+# MAGIC t2.concept_code BETWEEN 'I34' AND 'I39.99' OR 
+# MAGIC t2.concept_code BETWEEN 'Q23.0' AND 'Q23.39' OR 
+# MAGIC t2.concept_code BETWEEN 'Z95.2' AND 'Z95.4' 
+# MAGIC )) THEN 1 ELSE 0 END) AS valve_dis_quan_flag,
+# MAGIC
+# MAGIC -- pulmonary circulatory disorders
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('I28.0', 'I28.8', 'I28.9') OR 
+# MAGIC t2.concept_code BETWEEN 'I26' AND 'I27.9'
+# MAGIC )) THEN 1 ELSE 0 END) AS pulm_circ_disord_quan_flag,
+# MAGIC
+# MAGIC -- peripheral vascular disorders
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('I10') 
+# MAGIC )) THEN 1 ELSE 0 END) AS periph_vasc_dis_quan_flag,
+# MAGIC
+# MAGIC -- Hypertension, uncomplicated
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('I10') 
+# MAGIC )) THEN 1 ELSE 0 END) AS hyperten_uncomp_quan_flag,
+# MAGIC
+# MAGIC -- Hypertension, complicated
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('I11', 'I12', 'I13', 'I15') 
+# MAGIC )) THEN 1 ELSE 0 END) AS hyperten_comp_quan_flag,
+# MAGIC
+# MAGIC -- hypertension, via AHRQ
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('I10') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('O10.0', 'O10.9', 'I11.9', 'I15.2', 'I15.8', 'I15.9') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('I11.0', 'I13.0', 'I13.2', 'I12.9', 'I15.0', 'I15.1', 'I12.0', 'I16.0', 'I16.1', 'I16.9', 'I67.4', 'O10.1', 'O10.2', 'O10.3', 'O10.4', 'O11.1', 'O11.2', 'O11.3', 'O11.4', 'O11.5', 'O11.9') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,6) IN ('I13.10', 'I13.11')
+# MAGIC )) THEN 1 ELSE 0 END) AS hypertension_ahrq_flag,
+# MAGIC
+# MAGIC -- Paralysis
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('G04.1', 'G11.4', 'G80.1', 'G80.2', 'G83.9') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,4) IN ('G81.', 'G82.') OR 
+# MAGIC t2.concept_code BETWEEN 'G83.0' AND 'G83.4' 
+# MAGIC )) THEN 1 ELSE 0 END) AS paralysis_quan_flag,
+# MAGIC
+# MAGIC -- Other Neurological Disorders
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('G10', 'G11', 'G12', 'G20', 'G30', 'G35') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('E75.0', 'E75.1', 'E75.4', 'F84.2', 'G13.2', 'G13.8', 'G21.4', 'G24.0', 'G24.2', 'G24.8', 'G25.4', 'G25.5', 'G31.1', 'G31.2', 'G31.8', 'G31.9') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,6) IN ('E75.23', 'E75.25', 'E75.29', 'G25.81', 'G31.01', 'G31.09', 'G32.81')
+# MAGIC )) THEN 1 ELSE 0 END) AS other_neuro_quan_flag,
+# MAGIC
+# MAGIC -- Chronic pulmonary disease
+# MAGIC MAX(
+# MAGIC CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('J68.4') OR 
+# MAGIC t2.concept_code BETWEEN 'J40' AND 'J47.ZZZZ' OR 
+# MAGIC t2.concept_code BETWEEN 'J60' AND 'J67.ZZZZ'
+# MAGIC )) THEN 1 ELSE 0 END) AS chronic_pulm_dis_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('I27.8', 'I27.9', 'J68.4', 'J70.1', 'J70.3') OR 
+# MAGIC t2.concept_code BETWEEN 'J40' AND 'J47.ZZZZ' OR 
+# MAGIC t2.concept_code BETWEEN 'J60' AND 'J67.ZZZZ'
+# MAGIC )) THEN 1 ELSE 0 END) AS chronic_pulm_dis_quan_flag,
+# MAGIC
+# MAGIC -- Diabetes, uncomplicated
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('O24') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('E08.0', 'E08.1', 'E08.9', 'E09.0', 'E09.1', 'E09.9', 'E10.1', 'E10.9', 'E11.0', 'E11.9', 'E13.0', 'E13.1', 'E13.9')
+# MAGIC )) THEN 1 ELSE 0 END) AS diab_uncomp_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('E10.0', 'E10.1', 'E10.9', 'E11.0', 'E11.1', 'E11.9', 'E12.0', 'E12.1', 'E12.9', 'E13.0', 'E13.1', 'E13.9', 'E14.0', 'E14.1', 'E14.9')
+# MAGIC )) THEN 1 ELSE 0 END) AS diab_uncomp_quan_flag,
+# MAGIC
+# MAGIC -- diabetes, complicated
+# MAGIC MAX(CASE WHEN ((
+# MAGIC t2.concept_code BETWEEN 'E10.2' AND 'E10.8' OR 
+# MAGIC t2.concept_code BETWEEN 'E11.2' AND 'E11.8' OR 
+# MAGIC t2.concept_code BETWEEN 'E12.2' AND 'E12.8' OR 
+# MAGIC t2.concept_code BETWEEN 'E13.2' AND 'E13.8' OR 
+# MAGIC t2.concept_code BETWEEN 'E14.2' AND 'E14.8' 
+# MAGIC )) THEN 1 ELSE 0 END) AS diab_comp_quan_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('E08.2', 'E08.3', 'E08.4', 'E08.5', 'E08.6', 'E08.8', 'E09.2', 'E09.3', 'E09.4', 'E09.5', 'E09.6', 'E09.8', 'E10.2', 'E10.3', 'E10.4', 'E10.5', 'E10.6', 'E10.7', 'E10.8', 'E11.2', 'E11.3', 'E11.4', 'E11.5', 'E11.6', 'E11.8', 'E13.2', 'E13.3', 'E13.4', 'E13.5', 'E13.6', 'E13.8', 'P70.2')
+# MAGIC )) THEN 1 ELSE 0 END) AS diab_comp_ahrq_flag,
+# MAGIC
+# MAGIC -- Hyperthyroidism, AHRQ and QUAN agree.
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('E89.0') OR 
+# MAGIC t2.concept_code BETWEEN 'E00' AND 'E03.99'
+# MAGIC )) THEN 1 ELSE 0 END) AS hyperthyr_flag,
+# MAGIC
+# MAGIC -- Renal failure
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('N18', 'N19') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('I12.0', 'I13.1', 'N25.0', 'Z49.0', 'Z49.1', 'Z49.2', 'Z94.0', 'Z99.2')
+# MAGIC )) THEN 1 ELSE 0 END) AS renal_fail_quan_flag,
+# MAGIC
+# MAGIC -- Liver disease
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('B18', 'K73', 'K74') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('K70.0', 'K70.1', 'K70.2', 'K70.3', 'K70.4', 'K70.9', 'K71.3', 'K71.4', 'K71.5', 'K71.7', 'K72.1', 'K72.9', 'K75.4', 'K76.0', 'K76.6', 'K76.9', 'Z94.4') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,6) IN ('K75.81', 'K76.89')
+# MAGIC )) THEN 1 ELSE 0 END) AS liver_dis_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('B18', 'I85', 'K70') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('I86.4', 'I98.2', 'K71.1', 'K71.7', 'K76.0', 'Z94.4') OR 
+# MAGIC t2.concept_code BETWEEN 'K71.3' AND 'K71.5' OR 
+# MAGIC t2.concept_code BETWEEN 'K72.' AND 'K74.ZZZZ' OR 
+# MAGIC t2.concept_code BETWEEN 'K76.2' AND 'K76.9' 
+# MAGIC )) THEN 1 ELSE 0 END) AS liver_dis_quan_flag,
+# MAGIC
+# MAGIC -- Peptic ulcer disease, excluding bleeding
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('K25.7', 'K25.9', 'K26.7', 'K26.9', 'K27.7', 'K27.9', 'K28.7', 'K28.9')
+# MAGIC )) THEN 1 ELSE 0 END) AS peptic_ulcer_quan_flag,
+# MAGIC
+# MAGIC -- HIV/AIDS
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('B20', 'B21', 'B22', 'B23', 'B24', 'Z21')
+# MAGIC )) THEN 1 ELSE 0 END) AS hiv_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC t2.concept_code BETWEEN 'B20.' AND 'B22.ZZZZ' OR
+# MAGIC SUBSTRING(t2.concept_code,1,4) IN ('B24.')
+# MAGIC )) THEN 1 ELSE 0 END) AS hiv_quan_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC t2.concept_code IN ('O98.73', 'O98.713', 'B97.35', 'O98.712', 'O98.719', 'O98.72', 'O98.711', 'O98.71')  
+# MAGIC )) THEN 1 ELSE 0 END) AS hiv_manual_flag,
+# MAGIC
+# MAGIC -- Lymphoma
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('C86.0', 'C86.1', 'C86.2', 'C86.3', 'C86.4', 'C86.5', 'C86.6', 'C90.0', 'C90.1', 'C90.2', 'C90.3', 'C96.0', 'C96.2', 'C96.4', 'C96.9', 'C96.A', 'C96.Z') OR 
+# MAGIC t2.concept_code BETWEEN 'C81' AND 'C85.99' OR 
+# MAGIC t2.concept_code BETWEEN 'C88' AND 'C88.99' OR 
+# MAGIC SUBSTRING(t2.concept_code,1,6) IN ('D47.Z9')
+# MAGIC )) THEN 1 ELSE 0 END) AS lymphoma_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,4) IN ('C88.', 'C96.') OR 
+# MAGIC t2.concept_code BETWEEN 'C81' AND 'C85.99' OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('C90.0', 'C90.2')
+# MAGIC )) THEN 1 ELSE 0 END) AS lymphoma_quan_flag,
+# MAGIC
+# MAGIC -- metastatic cancer
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('C77', 'C78', 'C79', 'CB0', 'CB1', 'CB8', 'C80') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('R18.0')
+# MAGIC )) THEN 1 ELSE 0 END) AS metast_cancer_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC t2.concept_code BETWEEN 'C77.' AND 'C80.99'
+# MAGIC )) THEN 1 ELSE 0 END) AS metast_cancer_quan_flag,      
+# MAGIC
+# MAGIC -- Solid tumor without metastasis
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('C43', 'C97') OR 
+# MAGIC t2.concept_code BETWEEN 'C00' AND 'C26.ZZZZ' OR 
+# MAGIC t2.concept_code BETWEEN 'C30' AND 'C34.ZZZZ' OR 
+# MAGIC t2.concept_code BETWEEN 'C37' AND 'C41.ZZZZ' OR 
+# MAGIC t2.concept_code BETWEEN 'C45' AND 'C58.ZZZZ' OR 
+# MAGIC t2.concept_code BETWEEN 'C60' AND 'C76.ZZZZ'
+# MAGIC )) THEN 1 ELSE 0 END) AS tumor_no_metas_quan_flag,                
+# MAGIC
+# MAGIC -- rheumatoid arthritis/collagen vascular diseases
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('M05', 'M06', 'M08', 'M32', 'M33', 'M34', 'M35', 'M36', 'M45', 'M46', 'M48', 'M49') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('L90.0', 'L94.0', 'L94.1', 'L94.3', 'M12.0')
+# MAGIC )) THEN 1 ELSE 0 END) AS rheum_collag_vasc_dis_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('M05', 'M06', 'M08', 'M30', 'M45' ) OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('L94.0', 'L94.1', 'L94.3', 'M12.0', 'M12.3', 'M46.1', 'M46.8', 'M46.9') OR 
+# MAGIC t2.concept_code BETWEEN 'M31.0' AND 'M31.3' OR
+# MAGIC t2.concept_code BETWEEN 'M32.0' AND 'M35.99' 
+# MAGIC )) THEN 1 ELSE 0 END) AS rheum_collag_vasc_dis_quan_flag,
+# MAGIC
+# MAGIC -- coagulopathy
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('D69.1', 'D69.3', 'D69.4', 'D69.5', 'D69.6') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,6) IN ('D75.82', 'O99.11', 'O99.12', 'O99.13') OR 
+# MAGIC t2.concept_code BETWEEN 'D65' AND 'D68.99'
+# MAGIC )) THEN 1 ELSE 0 END) AS coagulopath_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('D69.1') OR 
+# MAGIC t2.concept_code BETWEEN 'D65' AND 'D68.99' OR 
+# MAGIC t2.concept_code BETWEEN 'D69.3' AND '69.6'
+# MAGIC )) THEN 1 ELSE 0 END) AS coagulopath_quan_flag,
+# MAGIC
+# MAGIC -- obesity
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('E66')
+# MAGIC )) THEN 1 ELSE 0 END) AS obesity_quan_flag,
+# MAGIC
+# MAGIC -- weight loss
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('R63.4') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('R64') OR 
+# MAGIC t2.concept_code BETWEEN 'E40' AND 'E46.99'
+# MAGIC )) THEN 1 ELSE 0 END) AS weight_loss_quan_flag,
+# MAGIC
+# MAGIC -- Fluid and electrolyte disorders
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('E86.0', 'E86.1', 'E86.9', 'E87.0', 'E87.1', 'E87.2', 'E87.3', 'E87.4', 'E87.5', 'E87.6', 'E87.8') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,6) IN ('E87.70', 'E87.71', 'E87.79')
+# MAGIC )) THEN 1 ELSE 0 END) AS fluid_electrol_dis_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('E86', 'E87') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,4) IN ('E22.2')
+# MAGIC )) THEN 1 ELSE 0 END) AS fluid_electrol_dis_quan_flag,
+# MAGIC
+# MAGIC -- blood loss anemia
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('D50.0') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,6) IN ('O90.81', 'O99.01', 'O99.02', 'O99.03')
+# MAGIC )) THEN 1 ELSE 0 END) AS blood_loss_anemia_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('D50.0') 
+# MAGIC )) THEN 1 ELSE 0 END) AS blood_loss_anemia_quan_flag,
+# MAGIC
+# MAGIC -- deficiency anemia
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('D51', 'D52', 'D53', 'D63') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('D50.1', 'D50.8', 'D50.9', 'D64.9')
+# MAGIC )) THEN 1 ELSE 0 END) AS def_anemia_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('D50.8', 'D50.9') OR
+# MAGIC t2.concept_code BETWEEN 'D51.0' AND 'D53.99'
+# MAGIC )) THEN 1 ELSE 0 END) AS def_anemia_quan_flag,
+# MAGIC
+# MAGIC -- alcohol abuse
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('F10')
+# MAGIC )) THEN 1 ELSE 0 END) AS alc_abuse_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('F10', 'E52', 'T51') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,4) IN ('G62.1', 'I42.6', 'K29.2', 'K70.0', 'K70.3', 'K70.9', 'Z50.2', 'Z71.4', 'Z72.1')
+# MAGIC )) THEN 1 ELSE 0 END) AS alc_abuse_quan_flag,
+# MAGIC
+# MAGIC -- drug abuse
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('F11', 'F12', 'F13', 'F14', 'F15', 'F16', 'F18', 'F19', 'F55') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,6) IN ('O99.32')
+# MAGIC )) THEN 1 ELSE 0 END) AS drug_abuse_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC t2.concept_code BETWEEN 'F11.0' AND 'F16.99' OR
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('F18', 'F19') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('Z71.5', 'Z72.2')
+# MAGIC )) THEN 1 ELSE 0 END) AS drug_abuse_quan_flag,
+# MAGIC
+# MAGIC -- psychoses
+# MAGIC MAX(CASE WHEN ((
+# MAGIC t2.concept_code BETWEEN 'F22.0' AND 'F25.99' OR
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('F20', 'F28', 'F29') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('F30.2', 'F31.2', 'F31.5') 
+# MAGIC )) THEN 1 ELSE 0 END) AS psychos_quan_flag,
+# MAGIC
+# MAGIC -- depression
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code,1,3) IN ('F32', 'F33') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,5) IN ('F34.1') OR 
+# MAGIC SUBSTRING(t2.concept_code,1,6) IN ('F43.21')
+# MAGIC )) THEN 1 ELSE 0 END) AS depress_ahrq_flag,
+# MAGIC
+# MAGIC MAX(CASE WHEN ((
+# MAGIC SUBSTRING(t2.concept_code, 1, 5) IN ('F20.4', 'F34.1', 'F41.2', 'F43.2') OR 
+# MAGIC SUBSTRING(t2.concept_code, 1, 3) IN ('F32', 'F33') OR 
+# MAGIC t2.concept_code BETWEEN 'F31.3' AND 'F31.5' 
+# MAGIC )) THEN 1 ELSE 0 END) AS depress_quan_flag
+# MAGIC
+# MAGIC FROM crisp_sep2021.condition_occurrence AS t1
+# MAGIC RIGHT JOIN omop_vocab_20210727.concept AS t2 ON t2.concept_id = t1.condition_source_concept_id 
+# MAGIC GROUP BY t1.person_id 
+# MAGIC )
+# MAGIC
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC SELECT * FROM all_crisp_elixhauser
+
+# COMMAND ----------
+
+# Look at elixhauser data across all patients, get proportion that had each condition documented. 
+elix = spark.table('all_crisp_elixhauser')
+
+# Join them with a full list of all relevant patients. 
+people = spark.table('crisp_sep2021.person').select('person_id')
+feat = elix.join(people, on='person_id', how='outer')
+
+# Fill in for patients with no conditions that all comorbidities are 0.
+feat = feat.fillna(0)
+feat
+
+feat_prop = feat.select(*[mean(col_name).alias(col_name) for col_name in feat.columns])
+display(feat_prop)
+
+# COMMAND ----------
+
